@@ -170,21 +170,125 @@
           tests = {
             patch =
               let
+                yarnManifest = import ./tests/patch/yarn-manifest.nix;
                 workspace = pkgs.yarnpnp2nixLib.mkYarnPackagesFromManifest {
-                  yarnManifest = import ./tests/patch/yarn-manifest.nix;
+                  inherit yarnManifest;
                 };
+                unpatchedBson = workspace."bson@npm:6.10.1";
+                patchedBsonKey = "bson@patch:bson@npm%3A6.10.1#~/.yarn/patches/bson-npm-6.10.1-ce7e3d7ed8.patch::version=6.10.1&hash=5415a2";
+                patchedBson = workspace.${patchedBsonKey};
+                three = workspace."three@workspace:packages/three";
               in
-              pkgs.runCommand "test-patch" { } ''
-                result=$(${workspace."three@workspace:packages/three"}/bin/three)
-                echo result: $result
+              assert !(patchedBson.manifest.shouldBeUnplugged or false);
+              assert lib.hasSuffix ".zip" "${patchedBson.package}";
+              pkgs.runCommand "test-patch"
+                {
+                  nativeBuildInputs = [
+                    pkgs.jq
+                    pkgs.nodejs
+                    pkgs.yarnBerry
+                  ];
+                }
+                ''
+                  result=$(${three}/bin/three)
+                  echo result: $result
 
-                if [[ $result == true ]]; then
+                  if [[ $result != true ]]; then
+                    echo "expected true, got: $result"
+                    exit 1
+                  fi
+
+                  description=$(NODE_OPTIONS="--require ${three}/.pnp.cjs" node -e '
+                    const fs = require("node:fs");
+                    console.log(JSON.parse(fs.readFileSync("${patchedBson.package}/node_modules/bson/package.json", "utf8")).description);
+                  ')
+                  echo "patched description: $description"
+                  if [[ "$description" != "A bson parser for node.js and the browser (patched)" ]]; then
+                    echo "expected patched description, got: $description"
+                    exit 1
+                  fi
+
+                  export HOME="$TMPDIR/home"
+                  mkdir -p "$HOME"
+                  export YARN_PLUGINS="${pkgs.yarn-plugin-yarnpnp2nix}"
+                  export YARN_ENABLE_GLOBAL_CACHE=false
+                  export YARN_ENABLE_MIRROR=false
+                  export YARN_ENABLE_NETWORK=false
+                  export YARN_COMPRESSION_LEVEL=0
+                  export YARN_CHECKSUM_BEHAVIOR=update
+
+                  work="$TMPDIR/work"
+                  cp -r ${./tests/patch} "$work"
+                  chmod -R u+w "$work"
+                  mkdir -p "$work/.yarn/cache"
+                  cp ${unpatchedBson.package} "$work/.yarn/cache/bson-npm-6.10.1-ce7e3d7ed8-10c0.zip"
+                  cp ${patchedBson.package} "$work/.yarn/cache/bson-patch-57604a837f-10c0.zip"
+
+                  pushd "$work"
+
+                  # 1. Default install keeps locally patched JS package zipped (shouldBeUnplugged omitted)
+                  yarn install --mode=skip-build
+                  diff -u ${./tests/patch/yarn-manifest.nix} yarn-manifest.nix
+
+                  # 2. Explicit dependenciesMeta.unplugged = true unplugs the patched package
+                  jq '.dependenciesMeta = { "bson@6.10.1": { "unplugged": true } }' package.json > package.json.tmp
+                  mv package.json.tmp package.json
+                  yarn install --mode=skip-build
+                  if ! grep -q 'shouldBeUnplugged = true;' <(sed -n '/"bson@patch:/,/^    };/p' yarn-manifest.nix); then
+                    echo "expected bson@patch to have shouldBeUnplugged = true when dependenciesMeta.unplugged = true"
+                    exit 1
+                  fi
+
+                  # 3. A patch adding install scripts / preferUnplugged unplugs by default, including with virtual peers
+                  cat > .yarnrc.yml <<'EOF'
+                  packageExtensions:
+                    "bson@*":
+                      peerDependencies:
+                        two: "*"
+                  EOF
+                  cat > .yarn/patches/bson-npm-6.10.1-ce7e3d7ed8.patch <<'EOF'
+                  diff --git a/package.json b/package.json
+                  index cd41027ae388b0e28fd6098d1b107d3a4dc04e4c..bdc54f680f95553b7c8ce9808a7a87f3293d7d3d 100644
+                  --- a/package.json
+                  +++ b/package.json
+                  @@ -1,6 +1,7 @@
+                   {
+                     "name": "bson",
+                  -  "description": "A bson parser for node.js and the browser",
+                  +  "description": "A bson parser for node.js and the browser (patched)",
+                  +  "preferUnplugged": true,
+                     "keywords": [
+                       "mongodb",
+                       "bson",
+                  EOF
+                  jq 'del(.dependenciesMeta)' package.json > package.json.tmp
+                  mv package.json.tmp package.json
+                  yarn install --mode=skip-build
+                  if ! grep -q '"bson@virtual:.*#patch:bson@' yarn-manifest.nix; then
+                    echo "expected virtual patched bson entry in yarn-manifest.nix"
+                    exit 1
+                  fi
+                  if ! grep -q 'shouldBeUnplugged = true;' <(sed -n '/"bson@patch:/,/^    };/p' yarn-manifest.nix); then
+                    echo "expected bson@patch with preferUnplugged to have shouldBeUnplugged = true"
+                    exit 1
+                  fi
+
+                  # 4. Explicit dependenciesMeta.unplugged = false overrides unplugging and keeps outputHash
+                  jq '.dependenciesMeta = { "bson@6.10.1": { "unplugged": false } }' package.json > package.json.tmp
+                  mv package.json.tmp package.json
+                  yarn install --mode=skip-build
+                  if grep -q 'shouldBeUnplugged = true;' <(sed -n '/"bson@patch:/,/^    };/p' yarn-manifest.nix); then
+                    echo "expected bson@patch to omit shouldBeUnplugged when dependenciesMeta.unplugged = false"
+                    exit 1
+                  fi
+                  if ! grep -q 'outputHash = "' <(sed -n '/"bson@patch:/,/^    };/p' yarn-manifest.nix); then
+                    echo "expected bson@patch to retain outputHash when dependenciesMeta.unplugged = false"
+                    exit 1
+                  fi
+
+                  popd
                   echo ok > $out
-                else
-                  echo "expected true, got: $result"
-                  exit 1
-                fi
-              '';
+                '';
           };
         };
         treefmt-config = treefmt-eval.config;

@@ -188,7 +188,7 @@ let
 
       willFetch = src == null || isSourcePatch || isSourceTgz;
       willBuild = !willFetch;
-      willOutputBeZip = src == null && shouldBeUnplugged == false;
+      willOutputBeZip = (src == null || isSourcePatch) && shouldBeUnplugged == false;
 
       locatorJSON = builtins.toJSON (
         builtins.toJSON {
